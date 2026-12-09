@@ -298,6 +298,18 @@ const SCHEMA = [
      duration_ms INTEGER,
      created_at INTEGER NOT NULL
    )`,
+  // The session signing key lives here when SESSION_SECRET is not set, so the
+  // app never has to sign cookies with a constant that is in the source code.
+  `CREATE TABLE IF NOT EXISTS app_secrets (
+     name TEXT PRIMARY KEY,
+     value TEXT NOT NULL
+   )`,
+  // Fixed-window counters for the demo sign-up and AI request limits.
+  `CREATE TABLE IF NOT EXISTS rate_events (
+     key TEXT NOT NULL,
+     at INTEGER NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_rate_events ON rate_events(key, at)`,
 ];
 
 let schemaPromise = null;
@@ -342,8 +354,49 @@ function cookieHeader(request, name, value, maxAge, extra = '') {
   return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}${extra}`;
 }
 
+// A random key, made once and kept in D1. A constant fallback would let anyone
+// who reads the code sign their own cookies for any user id.
+let sessionSecretPromise = null;
+function sessionSecret(env) {
+  if (env.SESSION_SECRET) return Promise.resolve(String(env.SESSION_SECRET));
+  if (!sessionSecretPromise) {
+    sessionSecretPromise = (async () => {
+      const read = () => first(env, "SELECT value FROM app_secrets WHERE name = 'session'");
+      const found = await read();
+      if (found && found.value) return found.value;
+      const bytes = crypto.getRandomValues(new Uint8Array(32));
+      const value = [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+      await run(env, "INSERT OR IGNORE INTO app_secrets (name, value) VALUES ('session', ?)", value);
+      const saved = await read();
+      return (saved && saved.value) || value;
+    })().catch((err) => {
+      sessionSecretPromise = null;
+      throw err;
+    });
+  }
+  return sessionSecretPromise;
+}
+
+// Small fixed-window limiter. It caps floods of demo sign-ups and AI calls that
+// would spend the OpenAI credit.
+async function allowRequest(env, key, limit, windowMs) {
+  const now = Date.now();
+  const since = now - windowMs;
+  const row = await first(env, 'SELECT COUNT(*) AS n FROM rate_events WHERE key = ? AND at > ?', key, since);
+  const count = row && row.n ? Number(row.n) : 0;
+  if (count >= limit) return false;
+  await run(env, 'INSERT INTO rate_events (key, at) VALUES (?, ?)', key, now);
+  if (Math.random() < 0.05) await run(env, 'DELETE FROM rate_events WHERE at < ?', now - 86400000).catch(() => {});
+  return true;
+}
+
+function clientIp(request) {
+  const raw = request.headers.get('cf-connecting-ip') || request.headers.get('x-forwarded-for') || '';
+  return raw.split(',')[0].trim() || 'unknown';
+}
+
 async function hmacSign(env, data) {
-  const secret = env.SESSION_SECRET || 'dbs-operations-local-dev-secret';
+  const secret = await sessionSecret(env);
   const key = await crypto.subtle.importKey(
     'raw',
     enc.encode(secret),
@@ -735,6 +788,9 @@ on('GET', 'auth/done', async () => {
 on('POST', 'api/auth/demo', async ({ env, request }) => {
   if (googleEnabled(env) && env.ALLOW_DEMO_LOGIN !== '1') {
     return bad('Google sign-in is required on this deployment.', 403);
+  }
+  if (!(await allowRequest(env, `demo:${clientIp(request)}`, 10, 60 * 60 * 1000))) {
+    return bad('Too many new accounts from this device. Try again in one hour.', 429);
   }
   let body = {};
   try {
@@ -1288,7 +1344,10 @@ async function aiParse(env, text, nowMs, tzOffset) {
   }
 }
 
-on('POST', 'api/capture/parse', withUser(async ({ env, request }) => {
+on('POST', 'api/capture/parse', withUser(async ({ env, request, user }) => {
+  if (!(await allowRequest(env, `ai:${user.id}`, 60, 60 * 60 * 1000))) {
+    return bad('You reached the hourly limit for AI requests. Type the task instead.', 429);
+  }
   let body = {};
   try {
     body = await request.json();
@@ -1304,6 +1363,9 @@ on('POST', 'api/capture/parse', withUser(async ({ env, request }) => {
 }));
 
 on('POST', 'api/capture', withUser(async ({ env, request, user }) => {
+  if (!(await allowRequest(env, `ai:${user.id}`, 60, 60 * 60 * 1000))) {
+    return bad('You reached the hourly limit for AI requests. Type the task instead.', 429);
+  }
   let body = {};
   try {
     body = await request.json();
@@ -1337,7 +1399,10 @@ on('POST', 'api/capture', withUser(async ({ env, request, user }) => {
   return json({ task: taskOut(row), parsed }, 201);
 }));
 
-on('POST', 'api/transcribe', withUser(async ({ env, request }) => {
+on('POST', 'api/transcribe', withUser(async ({ env, request, user }) => {
+  if (!(await allowRequest(env, `ai:${user.id}`, 60, 60 * 60 * 1000))) {
+    return bad('You reached the hourly limit for AI requests. Type the task instead.', 429);
+  }
   if (!env.OPENAI_API_KEY) {
     return bad('Server transcription needs an OPENAI_API_KEY. Use a browser with speech recognition, or type the task.', 501);
   }
